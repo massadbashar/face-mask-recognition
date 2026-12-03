@@ -45,11 +45,11 @@ class ImageDataset(Dataset):
     def __getitem__(self, index):
         path = self.paths[index]
         try:
-            with Image.open(path) as image:
+            with Image.open(path, formats=("JPEG", "PNG")) as image:
                 rgb = image.convert("RGB").resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
                 # The original OpenCV pipeline supplied BGR channels to the CNN.
                 bgr = np.asarray(rgb, dtype=np.uint8)[:, :, ::-1].copy()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
             raise ValueError(f"Cannot decode image {path}: {error}") from error
         tensor = torch.from_numpy(bgr).permute(2, 0, 1).contiguous().float().div_(255)
         return tensor, path.name if self.labels is None else self.labels[index]

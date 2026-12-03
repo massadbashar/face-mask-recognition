@@ -2,11 +2,12 @@
 
 import argparse
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import torch
 
-from face_mask.artifacts import atomic_output
+from face_mask.artifacts import publish_training_run
 from face_mask.data import ImageDataset, make_loader, split_dataset
 from face_mask.engine import run_epoch
 from face_mask.model import CNN
@@ -18,11 +19,17 @@ def train(args):
         raise ValueError("--val-fraction must be between 0 and 1.")
     if not 0 < args.learning_rate < float("inf"):
         raise ValueError("--learning-rate must be positive and finite.")
-    if args.metrics_output.resolve() == args.checkpoint.resolve():
+    checkpoint = args.checkpoint.parent.resolve() / args.checkpoint.name
+    metrics_output = args.metrics_output.parent.resolve() / args.metrics_output.name
+    output_targets = {checkpoint.resolve(), metrics_output.resolve()}
+    if len(output_targets) != 2:
         raise ValueError("--metrics-output and --checkpoint must be different files.")
+    dataset = ImageDataset(args.train_dir, labeled=True)
+    for path in dataset.paths:
+        if path.resolve() in output_targets:
+            raise ValueError(f"Training outputs must not overwrite an input image: {path}")
     seed_everything(args.seed)
     device = resolve_device(args.device)
-    dataset = ImageDataset(args.train_dir, labeled=True)
     train_set, validation_set = split_dataset(dataset, args.val_fraction, args.seed)
     train_loader = make_loader(train_set, args, device, shuffle=True, seed=args.seed)
     validation_loader = make_loader(validation_set, args, device, seed=args.seed)
@@ -31,13 +38,13 @@ def train(args):
     history = []
     best_f1 = -1.0
     best_epoch = None
+    best_weights = None
 
     for epoch in range(1, args.epochs + 1):
         training = run_epoch(model, train_loader, device, optimizer)
         validation = run_epoch(model, validation_loader, device)
         if validation["f1"] > best_f1:
-            with atomic_output(args.checkpoint) as temporary:
-                torch.save(model.state_dict(), temporary)
+            best_weights = deepcopy(model.state_dict())
             best_f1 = validation["f1"]
             best_epoch = epoch
         row = {"epoch": epoch, "train": training, "validation": validation}
@@ -56,8 +63,7 @@ def train(args):
         "best_validation_f1": best_f1,
         "history": history,
     }
-    with atomic_output(args.metrics_output) as temporary:
-        temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    publish_training_run(checkpoint, metrics_output, best_weights, report)
 
 
 def main():

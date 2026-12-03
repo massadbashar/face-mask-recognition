@@ -1,12 +1,14 @@
 """Run the public CLI entry points against generated images."""
 
 import csv
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import torch
 from PIL import Image, ImageDraw
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -40,8 +42,13 @@ def test_train_evaluate_predict_end_to_end(tmp_path):
         return result.stdout
 
     invoke("model_training.py", "--train-dir", train, "--epochs", "2", "--val-fraction", "0.25")
-    assert (tmp_path / "ready_cnn.pkl").is_file()
+    checkpoint = tmp_path / "ready_cnn.pkl"
+    assert checkpoint.is_file()
     report = json.loads((tmp_path / "runs" / "metrics.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    assert report.pop("checkpoint_sha256") == digest
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert saved._metadata[""]["face_mask_training_report"] == report
     assert report["device"] == device
     assert len(report["history"]) == 2
     best = max(report["history"], key=lambda row: row["validation"]["f1"])

@@ -1,4 +1,6 @@
 import csv
+import hashlib
+import json
 from argparse import Namespace
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 import model_training
 import predict
+from face_mask.artifacts import publication_lock, publish_training_run
 from face_mask.data import ImageDataset, split_dataset
 from face_mask.engine import run_epoch, summarize
 from face_mask.model import CNN, load_model
@@ -70,6 +73,31 @@ def test_invalid_label_and_corrupt_image_report_the_filename(tmp_path):
     dataset = ImageDataset(tmp_path, labeled=False)
     with pytest.raises(ValueError, match="Cannot decode image .*unlabeled.png"):
         dataset[0]
+
+
+def test_image_decoder_rejects_other_formats_with_a_supported_extension(tmp_path):
+    image = tmp_path / "000001_1.jpg"
+    Image.new("RGB", (8, 8)).save(image, format="BMP")
+    dataset = ImageDataset(tmp_path, labeled=True)
+    with pytest.raises(ValueError, match="Cannot decode image .*000001_1.jpg"):
+        dataset[0]
+
+
+@pytest.mark.parametrize("output_name", ["checkpoint", "metrics_output"])
+def test_training_does_not_overwrite_inputs(tmp_path, output_name):
+    train_dir = tmp_path / "train"
+    train_dir.mkdir()
+    image = train_dir / "000001_1.jpg"
+    contents = b"input"
+    image.write_bytes(contents)
+    args = Namespace(
+        train_dir=train_dir, checkpoint=tmp_path / "best.pkl",
+        metrics_output=tmp_path / "metrics.json", val_fraction=0.2, learning_rate=0.001,
+    )
+    setattr(args, output_name, image)
+    with pytest.raises(ValueError, match="must not overwrite an input image"):
+        model_training.train(args)
+    assert image.read_bytes() == contents
 
 
 def test_predictions_keep_filenames_through_batches(monkeypatch, tmp_path):
@@ -133,3 +161,45 @@ def test_best_checkpoint_keeps_earliest_highest_validation_f1(monkeypatch, tmp_p
     ))
     weights = torch.load(checkpoint, weights_only=True)["weight"]
     torch.testing.assert_close(weights, initial + 1)
+
+
+def test_artifact_publication_leaves_the_previous_run_when_an_output_is_locked(tmp_path):
+    checkpoint = tmp_path / "best.pkl"
+    metrics = tmp_path / "metrics.json"
+    model = nn.Linear(1, 1)
+    publish_training_run(checkpoint, metrics, model.state_dict(), {"seed": 1})
+    previous_checkpoint = checkpoint.read_bytes()
+    previous_metrics = metrics.read_bytes()
+
+    with publication_lock(metrics):
+        with pytest.raises(ValueError, match="Output is locked"):
+            publish_training_run(checkpoint, metrics, model.state_dict(), {"seed": 2})
+
+    assert checkpoint.read_bytes() == previous_checkpoint
+    assert metrics.read_bytes() == previous_metrics
+    assert sorted(tmp_path.iterdir()) == sorted((checkpoint, metrics))
+    publish_training_run(checkpoint, metrics, model.state_dict(), {"seed": 2})
+    assert json.loads(metrics.read_text(encoding="utf-8"))["seed"] == 2
+
+
+def test_checkpoint_report_survives_a_failed_metrics_replacement(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "best.pkl"
+    metrics = tmp_path / "metrics.json"
+    model = nn.Linear(1, 1)
+    publish_training_run(checkpoint, metrics, model.state_dict(), {"seed": 1})
+    replace = Path.replace
+
+    def fail_metrics_replacement(path, target):
+        if target == metrics:
+            raise OSError("metrics destination unavailable")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_metrics_replacement)
+    with pytest.raises(OSError, match="metrics destination unavailable"):
+        publish_training_run(checkpoint, metrics, model.state_dict(), {"seed": 2})
+
+    weights = torch.load(checkpoint, weights_only=True)
+    model.load_state_dict(weights, strict=True)
+    assert weights._metadata[""]["face_mask_training_report"] == {"seed": 2}
+    previous_report = json.loads(metrics.read_text(encoding="utf-8"))
+    assert previous_report["checkpoint_sha256"] != hashlib.sha256(checkpoint.read_bytes()).hexdigest()
